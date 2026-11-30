@@ -880,6 +880,10 @@ class VLLMPagedMemLayerwiseGPUConnector(GPUConnectorInterface):
         :param ends: The ending indices of the KV cache in the corresponding
             token sequence.
 
+        :param kv_format: (kwargs) layout of the memory objects: KV_T2D (the
+            prefix cache's, default) or KV_2TD (the blend cache's, used to load
+            a blend hit that needs no recompute the same way).
+
         :raises ValueError: If 'slot_mapping' is not provided in kwargs.
         """
 
@@ -896,6 +900,9 @@ class VLLMPagedMemLayerwiseGPUConnector(GPUConnectorInterface):
 
         slot_mapping: torch.Tensor = kwargs["slot_mapping"]
         sync: bool = kwargs["sync"]
+        kv_format = kwargs.get("kv_format", MemoryFormat.KV_T2D)
+        assert kv_format in (MemoryFormat.KV_T2D, MemoryFormat.KV_2TD)
+        token_major = kv_format == MemoryFormat.KV_T2D
 
         self._lazy_initialize_buffer(self.kvcaches)
 
@@ -910,10 +917,12 @@ class VLLMPagedMemLayerwiseGPUConnector(GPUConnectorInterface):
 
         if self.use_gpu:
             buffer_shape = self.get_shape(num_tokens)
+            if not token_major:
+                buffer_shape = torch.Size([2, num_tokens, self.hidden_dim_size])
             assert self.gpu_buffer_allocator is not None
             tmp_gpu_buffer_obj: Optional[MemoryObj] = (
                 self.gpu_buffer_allocator.allocate(
-                    buffer_shape, self.dtype, MemoryFormat.KV_T2D
+                    buffer_shape, self.dtype, kv_format
                 )
             )
             assert tmp_gpu_buffer_obj is not None, (
@@ -939,18 +948,24 @@ class VLLMPagedMemLayerwiseGPUConnector(GPUConnectorInterface):
                     for start, end, memory_obj in zip(
                         starts, ends, memory_objs_layer, strict=False
                     ):
-                        assert memory_obj.metadata.fmt == MemoryFormat.KV_T2D
+                        assert memory_obj.metadata.fmt == kv_format
                         if self.use_gpu:
-                            tmp_gpu_buffer_obj.tensor[
-                                start - offset : end - offset
-                            ].copy_(memory_obj.tensor, non_blocking=True)
+                            if token_major:
+                                dst = tmp_gpu_buffer_obj.tensor[
+                                    start - offset : end - offset
+                                ]
+                            else:
+                                dst = tmp_gpu_buffer_obj.tensor[
+                                    :, start - offset : end - offset
+                                ]
+                            dst.copy_(memory_obj.tensor, non_blocking=True)
                         else:
                             lmc_ops.single_layer_kv_transfer(
                                 memory_obj.tensor,
                                 self.kvcaches[layer_id],
                                 slot_mapping_full,
                                 False,
-                                True,
+                                token_major,
                                 self.vllm_two_major,
                             )
 
@@ -963,7 +978,7 @@ class VLLMPagedMemLayerwiseGPUConnector(GPUConnectorInterface):
                             self.kvcaches[layer_id],
                             slot_mapping_full,
                             False,
-                            True,
+                            token_major,
                             self.vllm_two_major,
                         )
         yield

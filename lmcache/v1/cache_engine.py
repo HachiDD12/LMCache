@@ -616,6 +616,9 @@ class LMCacheEngine:
             assert isinstance(request_configs, dict)
 
         is_blend = isinstance(self.token_database, SegmentTokenDatabase)
+        # A caller may load through another connector than the engine's own,
+        # e.g. a blend hit that needs no recompute, loaded like a prefix hit.
+        gpu_connector = kwargs.pop("gpu_connector", None) or self.gpu_connector
 
         # Which backend actually holds the chunk (CPU hot vs disk, etc.). Must match
         # layerwise_batched_get(..., location=...) — see _process_tokens_internal.
@@ -671,16 +674,16 @@ class LMCacheEngine:
             )
 
             assert isinstance(
-                self.gpu_connector,
+                gpu_connector,
                 (
                     VLLMPagedMemLayerwiseGPUConnector,
                     VLLMBufferLayerwiseGPUConnector,
                     SGLangLayerwiseGPUConnector,
                 ),
             )
-            if is_blend:
+            if isinstance(gpu_connector, VLLMBufferLayerwiseGPUConnector):
                 kwargs["full_num_tokens"] = len(tokens)
-            mem_obj_consumer = self.gpu_connector.batched_to_gpu(starts, ends, **kwargs)
+            mem_obj_consumer = gpu_connector.batched_to_gpu(starts, ends, **kwargs)
             next(mem_obj_consumer)
 
             to_count_down = []

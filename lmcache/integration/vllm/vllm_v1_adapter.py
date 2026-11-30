@@ -50,6 +50,7 @@ from lmcache.v1.gpu_connector import (
 )
 from lmcache.v1.internal_api_server.api_server import InternalAPIServer
 from lmcache.v1.lookup_client import LookupClientFactory
+from lmcache.v1.memory_management import MemoryFormat
 from lmcache.v1.lookup_client.lmcache_async_lookup_client import (
     LMCacheAsyncLookupServer,
 )
@@ -290,6 +291,11 @@ class ReqMeta:
     # Blend mode only: recompute ratio for this request's blend, or None for
     # the configured one (see BLEND_RECOMPUTE_RATIO_KEY).
     blend_recompute_ratio: Optional[float] = None
+    # Blend mode only: the request asks for no recompute and its hit covers
+    # the prompt from token 0 without gaps, so nothing is blended. Its KV is
+    # loaded the way the prefix cache loads: layer by layer during the
+    # forward, straight into vLLM's paged buffer.
+    blend_plain_load: bool = False
     # Load view, set only when the save view (`token_ids`/`slot_mapping`) is
     # shorter than the tokens to load. The save view is cut down to a chunk
     # boundary during chunked prefill, which can fall below
@@ -709,6 +715,17 @@ class LMCacheConnectorV1Impl:
                     self.lmcache_engine.gpu_connector,
                     config,
                 )
+                # The prefix cache's layerwise loader, for plain loads
+                # (ReqMeta.blend_plain_load) of blend-format KV.
+                blend_conn = self.lmcache_engine.gpu_connector
+                self._plain_load_connector = VLLMPagedMemLayerwiseGPUConnector(
+                    blend_conn.hidden_dim_size,
+                    blend_conn.num_layers,
+                    use_gpu=True,
+                    chunk_size=config.chunk_size,
+                    dtype=blend_conn.dtype,
+                    device=blend_conn.device,
+                )
 
             # Create lookup server using factory
             assert self.lmcache_engine is not None
@@ -790,6 +807,8 @@ class LMCacheConnectorV1Impl:
         self._blend_dedup = os.environ.get(
             "LMCACHE_BLEND_SIBLING_DEDUP", "1"
         ).lower() not in ("0", "false", "no")
+        # scheduler side: request id -> hit tokens of its lookup (blend mode)
+        self._blend_hit_tokens: dict[str, int] = {}
         # scheduler side: prompt digest -> (donor req_id, blended token count)
         self._kv_donor_by_digest: dict[bytes, tuple[str, int]] = {}
         self._kv_donor_digest_by_req: dict[str, bytes] = {}
@@ -940,10 +959,13 @@ class LMCacheConnectorV1Impl:
 
         self.layerwise_retrievers = []
 
+        last_plain_idx = -1
         for idx, request in enumerate(metadata.requests):
             if request.load_spec is None:
                 continue
             last_idx = idx
+            if request.blend_plain_load:
+                last_plain_idx = idx
 
         for idx, request in enumerate(metadata.requests):
             if request.load_spec is None:
@@ -1008,6 +1030,27 @@ class LMCacheConnectorV1Impl:
                                 request.kv_donor_req_id,
                                 request.req_id,
                             )
+                        elif request.blend_plain_load:
+                            # Nothing to recompute: the prefix cache's load,
+                            # advanced layer by layer in wait_for_layer_load.
+                            with _profiler.phase(
+                                "adapter.start_load_kv.plain_load_init"
+                            ):
+                                layerwise_retriever = (
+                                    self.lmcache_engine.retrieve_layer(
+                                        tokens[:lmcache_cached_tokens],
+                                        token_mask[:lmcache_cached_tokens],
+                                        gpu_connector=self._plain_load_connector,
+                                        kv_format=MemoryFormat.KV_2TD,
+                                        kvcaches=kvcaches,
+                                        slot_mapping=dst_slots,
+                                        sync=idx == last_plain_idx,
+                                    )
+                                )
+                                # NOTE: retrieve for two layers at the first layer
+                                next(layerwise_retriever)
+                                next(layerwise_retriever)
+                            self.layerwise_retrievers.append(layerwise_retriever)
                         else:
                             if request.kv_donor_req_id is not None:
                                 # Deterministic across ranks: every worker
@@ -1429,6 +1472,7 @@ class LMCacheConnectorV1Impl:
         else:
             max_hit_end = lookup_result
             blend_hit_tokens = max_hit_end
+        self._blend_hit_tokens[request.request_id] = blend_hit_tokens
 
         # When prompt length is divisible by the block size and all
         # blocks are cached, we need to recompute the last token.
@@ -1589,10 +1633,28 @@ class LMCacheConnectorV1Impl:
             if self.config.enable_blending and self._blend_save_gaps:
                 saved_prefix = 0
 
+            # No recompute asked for, and the hit covers [0, hit end) without
+            # gaps: nothing to blend, so load it like a prefix hit. Each such
+            # request loads for itself, as in the prefix cache (no donor).
+            blend_ratio = None
+            plain_load = False
+            hit_tokens = self._blend_hit_tokens.pop(request.req_id, None)
+            if self.config.enable_blending:
+                blend_ratio = extract_blend_recompute_ratio(request.sampling_params)
+                plain_load = (
+                    blend_ratio == 0
+                    and load_spec is not None
+                    and load_spec.can_load
+                    and load_spec.vllm_cached_tokens == 0
+                    and lmcache_cached_tokens > 0
+                    and hit_tokens == lmcache_cached_tokens
+                )
+
             kv_donor_req_id = None
             is_kv_donor = False
             if (
                 self.config.enable_blending
+                and not plain_load
                 and self._blend_dedup
                 and load_spec is not None
                 and load_spec.can_load
@@ -1634,16 +1696,20 @@ class LMCacheConnectorV1Impl:
             if req_meta is not None:
                 req_meta.kv_donor_req_id = kv_donor_req_id
                 req_meta.is_kv_donor = is_kv_donor
-                if self.config.enable_blending:
-                    req_meta.blend_recompute_ratio = extract_blend_recompute_ratio(
-                        request.sampling_params
+                req_meta.blend_recompute_ratio = blend_ratio
+                req_meta.blend_plain_load = plain_load
+                if blend_ratio is not None:
+                    logger.info(
+                        "Reqid: %s, blend recompute ratio override: %s",
+                        request.req_id,
+                        blend_ratio,
                     )
-                    if req_meta.blend_recompute_ratio is not None:
-                        logger.info(
-                            "Reqid: %s, blend recompute ratio override: %s",
-                            request.req_id,
-                            req_meta.blend_recompute_ratio,
-                        )
+                if plain_load:
+                    logger.info(
+                        "Reqid: %s, plain load of %d tokens (prefix-cache path)",
+                        request.req_id,
+                        lmcache_cached_tokens,
+                    )
                 meta.add_request(req_meta)
 
         cached_reqs = scheduler_output.scheduled_cached_reqs
@@ -1723,6 +1789,7 @@ class LMCacheConnectorV1Impl:
     ) -> tuple[bool, Optional[dict[str, Any]]]:
         # Called before the request's blocks are freed.
         self._evict_kv_donor(request.request_id)
+        self._blend_hit_tokens.pop(request.request_id, None)
 
         params = (
             request.kv_transfer_params
