@@ -1,5 +1,6 @@
 # Standard
 import argparse
+import array
 import asyncio
 import contextlib
 import gc
@@ -36,6 +37,7 @@ from huggingface_hub import hf_hub_download
 
 # First Party
 from lmcache.integration.vllm.utils import ENGINE_NAME
+from lmcache.integration.vllm.vllm_v1_adapter import BLEND_RECOMPUTE_RATIO_KEY
 from lmcache.v1.cache_engine import LMCacheEngineBuilder
 
 # Local
@@ -59,6 +61,11 @@ class ChatCompletionRequest(BaseModel):
     n: Optional[int] = Field(1, description="Number of completions to generate")
     max_tokens: Optional[int] = Field(1000, description="Maximum tokens to generate")
     tools: Optional[List[dict]] = Field(None, description="Tools for function calling")
+    exact_repeat: Optional[bool] = Field(
+        None,
+        description="Set by the client when this prompt repeats one it sent "
+        "earlier (e.g. the sampled repair after its greedy repair); read by --route hint",
+    )
 
 
 class ChatCompletionResponse(BaseModel):
@@ -324,14 +331,20 @@ class BlendServer:
                  prefix_cache_capacity_tokens: int = 0,
                  min_chunk_size: int = 0,
                  chunk_dist_file: str = None,
-                 sibling_gate: str = "leader"):
+                 sibling_gate: str = "leader",
+                 route: str = "off",
+                 repeat_recompute_ratio: float = 0.0):
         self.model = model
         self.sibling_gate = sibling_gate
+        self.route = route
+        self.repeat_recompute_ratio = repeat_recompute_ratio
+        # Digests of every prompt this server has been sent, for --route digest
+        self._seen_prompt_digests: set[bytes] = set()
         self.use_disk = use_disk
         self.blend_special_str = blend_special_str
         self.blend_granularity = blend_granularity
         self.lmcache_connector = "LMCacheConnectorV1"
-        self.log_file = log_file
+        self.log_file = os.path.expanduser(log_file)
         self.enable_ttft = enable_ttft
         self.enable_prefix_cache_stats = enable_prefix_cache_stats
         self.min_chunk_size = min_chunk_size
@@ -350,7 +363,9 @@ class BlendServer:
         
         # Setup environment variables
         setup_environment_variables(use_disk, blend_special_str)
-        
+        if route != "off" and os.environ["LMCACHE_ENABLE_BLENDING"].strip().lower() not in ("true", "1"):
+            raise RuntimeError("--route needs blending (LMCACHE_ENABLE_BLENDING unset or True)")
+
         # Load system prompt for Devstral
         self.system_prompt = self.load_system_prompt(model, "SYSTEM_PROMPT.txt")
         
@@ -379,7 +394,8 @@ class BlendServer:
                 "top_p": request.top_p,
                 "n": request.n,
                 "max_tokens": request.max_tokens,
-                "tools": request.tools
+                "tools": request.tools,
+                "exact_repeat": request.exact_repeat,
             },
             "response": {
                 "id": response.id,
@@ -416,6 +432,43 @@ class BlendServer:
         if self.sibling_gate == "off":
             return None
         return sibling_gate_extra_args(req_id, n)
+
+    def route_extra_args(self, req_id: str, request: ChatCompletionRequest,
+                         prompt_tokens: List[int]) -> Optional[dict]:
+        """``SamplingParams.extra_args`` that pick the reuse path of one
+        request (None to blend as configured).
+
+        An exact repeat of an earlier prompt finds every chunk stored at the
+        position it is sent at, so its chunks are used as stored, as prefix
+        caching would; only the separators between chunks, which are never
+        stored, are recomputed (recompute ratio --repeat-recompute-ratio).
+        Every other request is blended. With 'hint' the client says which
+        requests are exact repeats (the agent knows when it re-sends a
+        prompt); with 'digest' the server detects them from a hash of the
+        prompt tokens. Both signals are logged in either mode."""
+        if self.route == "off":
+            return None
+        digest = hashlib.blake2b(
+            array.array("q", prompt_tokens).tobytes(), digest_size=16
+        ).digest()
+        seen_before = digest in self._seen_prompt_digests
+        self._seen_prompt_digests.add(digest)
+        if self.route == "hint":
+            exact_repeat = bool(request.exact_repeat)
+        else:
+            exact_repeat = seen_before
+        print(f"[ROUTE] req_id={req_id} route={'repeat' if exact_repeat else 'blend'} "
+              f"hint={request.exact_repeat} seen_before={seen_before}")
+        if not exact_repeat:
+            return None
+        return {BLEND_RECOMPUTE_RATIO_KEY: self.repeat_recompute_ratio}
+
+    def sampling_extra_args(self, req_id: str, request: ChatCompletionRequest,
+                            prompt_tokens: List[int]) -> Optional[dict]:
+        """Gate and route ``extra_args`` of one request, merged."""
+        extra_args = dict(self.gate_extra_args(req_id, request.n) or {})
+        extra_args.update(self.route_extra_args(req_id, request, prompt_tokens) or {})
+        return extra_args or None
 
     def load_system_prompt(self, repo_id: str, filename: str) -> str:
         """Load system prompt from HuggingFace hub"""
@@ -744,16 +797,22 @@ class BlendServer:
                 n=request.n,
                 max_tokens=request.max_tokens,
                 output_kind=RequestOutputKind.DELTA,
-                extra_args=self.gate_extra_args(req_id, request.n),
+                extra_args=self.sampling_extra_args(req_id, request, prompt_tokens),
             )
 
-            # Variables for timing
+            # Variables for timing. The agent sends one request at a time,
+            # so the process-wide GC switch only covers this request's window.
+            if GC_OFF_DURING_TIMING:
+                gc.disable()
             start_time = time.perf_counter()
             first_token_time = None
             ttft = None
             # Store text for each completion (n completions)
             completions_text = [""] * request.n
-            
+            # Per-child (completion_output.index) first-token time and finish.
+            child_ttft: dict = {}
+            child_finish: dict = {}
+
             async def _stream_once() -> None:
                 nonlocal first_token_time, ttft
                 async for output in self.llm.generate(
@@ -761,26 +820,38 @@ class BlendServer:
                     sampling_params=sampling_params,
                     request_id=req_id,
                 ):
-                    # Handle multiple completions (n > 1)
-                    for i, completion_output in enumerate(output.outputs):
+                    # DELTA mode: one child per output, identified by its index
+                    for completion_output in output.outputs:
+                        i = completion_output.index
                         if i < len(completions_text):
                             chunk_text = completion_output.text
                             if chunk_text:
+                                now = time.perf_counter()
                                 if first_token_time is None:
-                                    first_token_time = time.perf_counter()
+                                    first_token_time = now
                                     ttft = first_token_time - start_time
                                     print(f"[INFO] TTFT: {ttft:.4f} seconds (req_id={req_id})")
                                 completions_text[i] += chunk_text
+                                child_ttft.setdefault(i, now - start_time)
+                            if completion_output.finish_reason is not None:
+                                child_finish[i] = completion_output.finish_reason
 
                     if output.finished:
                         break
-            
+
             # Enforce a hard timeout for the whole streaming operation (e.g., 600s)
-            await asyncio.wait_for(_stream_once(), timeout=600.0)
+            try:
+                await asyncio.wait_for(_stream_once(), timeout=600.0)
+            finally:
+                if GC_OFF_DURING_TIMING:
+                    gc.enable()
             end_time = time.perf_counter()
             generation_time = end_time - start_time
-            print(f"[INFO] Generation time: {generation_time:.4f} seconds for {len(prompt_tokens)} tokens")
-            
+            print(f"[INFO] Generation time: {generation_time:.4f} seconds for {len(prompt_tokens)} tokens (req_id={req_id})")
+            if request.n and request.n > 1:
+                emit_child_lines(req_id, request.n, child_ttft,
+                                 dict(enumerate(completions_text)), child_finish)
+
             # Build choices from all completions
             choices = []
             for i, text in enumerate(completions_text):
@@ -825,6 +896,8 @@ class BlendServer:
         except asyncio.TimeoutError:
             msg = f"Request {req_id} timed out after 600 seconds."
             print(f"[ERROR] {msg}")
+            # Otherwise it keeps decoding under the agent's next request
+            await self.llm.abort(request_id=req_id)
             raise HTTPException(status_code=500, detail=msg)
         except Exception as e:
             print(f"[ERROR] Error handling chat completion (req_id={req_id}), type: {type(e)}, message: {str(e)}")
@@ -853,7 +926,8 @@ class BlendServer:
                             top_p=request_data.get('top_p', 0.95),
                             n=request_data.get('n', 1),
                             max_tokens=request_data.get('max_tokens', 1000),
-                            tools=request_data.get('tools')
+                            tools=request_data.get('tools'),
+                            exact_repeat=request_data.get('exact_repeat'),
                         ),
                         'original_timestamp': log_entry.get('timestamp'),
                         'original_generation_time': log_entry.get('generation_time')
@@ -886,6 +960,8 @@ class BlendServer:
                 "min_chunk_size": self.min_chunk_size,
                 "use_disk": self.use_disk,
                 "sibling_gate": self.sibling_gate,
+                "route": self.route,
+                "repeat_recompute_ratio": self.repeat_recompute_ratio,
                 "lmcache_enable_blending": os.environ.get("LMCACHE_ENABLE_BLENDING"),
                 "prefix_cache_stats": (
                     None if self.prefix_cache_stats is None else {
@@ -1014,7 +1090,7 @@ class BlendServer:
             n=request.n,
             max_tokens=request.max_tokens,
             output_kind=RequestOutputKind.DELTA,
-            extra_args=self.gate_extra_args(req_id, request.n),
+            extra_args=self.sampling_extra_args(req_id, request, prompt_tokens),
         )
 
         # Variables for timing. Mock requests run one at a time, so the
@@ -1337,6 +1413,24 @@ def parse_args():
              "arrived, then admit them together. 'observe': stock scheduling, "
              "[SIBLING_GATE] logging only. 'off': stock vLLM scheduler class."
     )
+    parser.add_argument(
+        "--route",
+        default="off",
+        choices=["off", "hint", "digest"],
+        help="Reuse path per request (blend mode only). 'off' (default): "
+             "blend every request. 'hint': exact repeats, as flagged by the "
+             "client's exact_repeat field (also read from a replayed trace), "
+             "use their stored chunks as they are; the rest blend. 'digest': "
+             "the same, but the server flags a prompt as an exact repeat when "
+             "it has been sent before. One [ROUTE] line per request."
+    )
+    parser.add_argument(
+        "--repeat-recompute-ratio",
+        type=float,
+        default=0.0,
+        help="Recompute ratio for requests routed as exact repeats (default "
+             "0: recompute only the separators between stored chunks)."
+    )
 
     return parser.parse_args()
 
@@ -1347,6 +1441,9 @@ def main():
     # Validate mock mode arguments
     if args.mock and not args.mock_file:
         print("Error: --mock flag requires --mock-file to be specified")
+        return
+    if args.route != "off" and not (args.mock or args.enable_ttft):
+        print("Error: --route needs --mock or --enable-ttft")
         return
     
     # Create and run server
@@ -1363,6 +1460,8 @@ def main():
         min_chunk_size=args.min_chunk_size,
         chunk_dist_file=args.chunk_dist_file,
         sibling_gate=args.sibling_gate,
+        route=args.route,
+        repeat_recompute_ratio=args.repeat_recompute_ratio,
     )
 
     print(f"Starting LMCache Blend Server on {args.host}:{args.port}")
@@ -1378,6 +1477,7 @@ def main():
         print(f"Prefix cache capacity (tokens, 0 = unlimited): {args.prefix_cache_capacity_tokens}")
     print(f"Min chunk size: {args.min_chunk_size}")
     print(f"Sibling gate: {args.sibling_gate}")
+    print(f"Route: {args.route} (exact-repeat recompute ratio {args.repeat_recompute_ratio})")
     if args.chunk_dist_file:
         print(f"Chunk distribution file: {args.chunk_dist_file}")
     
@@ -1386,6 +1486,21 @@ def main():
         import asyncio
         asyncio.run(server.run_mock_experiment(args.mock_file))
     else:
+        emit_run_manifest(
+            mock_file=None,
+            model=args.model,
+            extra={
+                "blend_granularity": args.blend_granularity,
+                "min_chunk_size": args.min_chunk_size,
+                "use_disk": args.use_disk,
+                "sibling_gate": args.sibling_gate,
+                "route": args.route,
+                "repeat_recompute_ratio": args.repeat_recompute_ratio,
+                "lmcache_enable_blending": os.environ.get("LMCACHE_ENABLE_BLENDING"),
+                "log_file": server.log_file,
+                "enable_ttft": args.enable_ttft,
+            },
+        )
         server.run(host=args.host, port=args.port)
 
 

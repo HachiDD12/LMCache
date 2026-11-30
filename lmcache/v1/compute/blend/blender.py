@@ -118,6 +118,9 @@ class LMCBlender:
                 topk_num = len(top_indices)
                 top_indices, _ = torch.sort(top_indices)
             else:
+                # A ratio of 0 with no gaps would select nothing; recompute
+                # one token so the remaining layers still have a query.
+                topk_num = max(topk_num, 1)
                 top_indices = torch.topk(diff_k, k=topk_num).indices
                 top_indices, _ = torch.sort(top_indices)
 
@@ -174,16 +177,28 @@ class LMCBlender:
         self,
         tokens: Union[torch.Tensor, list[int]],
         mask: Optional[torch.Tensor] = None,
+        recompute_ratio: Optional[float] = None,
         **kwargs,
     ):
         """
         Perform blending for the given tokens.
+
+        :param recompute_ratio: Overrides the configured recompute ratio for
+            this call only. Gaps between hit chunks are always recomputed; the
+            ratio only adds selected tokens on top. With 0, the hit chunks are
+            used as stored and only the gaps are recomputed.
         """
 
         if isinstance(tokens, list):
             tokens = torch.tensor(tokens).cuda()
 
-        layerwise_blender = self.blend_layer(tokens, mask, **kwargs)
+        default_ratios = self.common_metadata.recomp_ratios
+        if recompute_ratio is not None:
+            self.common_metadata.recomp_ratios = [recompute_ratio]
+        try:
+            layerwise_blender = self.blend_layer(tokens, mask, **kwargs)
 
-        for i in range(self.num_layers + 2):
-            next(layerwise_blender)
+            for i in range(self.num_layers + 2):
+                next(layerwise_blender)
+        finally:
+            self.common_metadata.recomp_ratios = default_ratios

@@ -114,6 +114,22 @@ def extract_request_configs(sampling_params: SamplingParams) -> Optional[dict]:
     return request_configs
 
 
+# Blend mode: `SamplingParams.extra_args` key that overrides the configured
+# recompute ratio for one request (e.g. 0 for an exact repeat of a stored
+# prompt, whose hit chunks need no repair). Kept out of `kv_transfer_params`
+# because request configs become part of the cache keys.
+BLEND_RECOMPUTE_RATIO_KEY = "lmcache_blend_recompute_ratio"
+
+
+def extract_blend_recompute_ratio(
+    sampling_params: Optional[SamplingParams],
+) -> Optional[float]:
+    extra_args = getattr(sampling_params, "extra_args", None)
+    if not extra_args or extra_args.get(BLEND_RECOMPUTE_RATIO_KEY) is None:
+        return None
+    return float(extra_args[BLEND_RECOMPUTE_RATIO_KEY])
+
+
 @dataclass
 class RequestTracker:
     # Request id
@@ -271,6 +287,9 @@ class ReqMeta:
     # Blend mode only: this request's blended KV may be copied by later
     # requests with the same prompt, so the worker must remember its slots.
     is_kv_donor: bool = False
+    # Blend mode only: recompute ratio for this request's blend, or None for
+    # the configured one (see BLEND_RECOMPUTE_RATIO_KEY).
+    blend_recompute_ratio: Optional[float] = None
     # Load view, set only when the save view (`token_ids`/`slot_mapping`) is
     # shorter than the tokens to load. The save view is cut down to a chunk
     # boundary during chunked prefill, which can fall below
@@ -1006,6 +1025,7 @@ class LMCacheConnectorV1Impl:
                             self.blender.blend(
                                 tokens[:lmcache_cached_tokens],
                                 token_mask[:lmcache_cached_tokens],
+                                recompute_ratio=request.blend_recompute_ratio,
                                 kvcaches=kvcaches,
                                 slot_mapping=dst_slots,
                             )
@@ -1614,6 +1634,16 @@ class LMCacheConnectorV1Impl:
             if req_meta is not None:
                 req_meta.kv_donor_req_id = kv_donor_req_id
                 req_meta.is_kv_donor = is_kv_donor
+                if self.config.enable_blending:
+                    req_meta.blend_recompute_ratio = extract_blend_recompute_ratio(
+                        request.sampling_params
+                    )
+                    if req_meta.blend_recompute_ratio is not None:
+                        logger.info(
+                            "Reqid: %s, blend recompute ratio override: %s",
+                            request.req_id,
+                            req_meta.blend_recompute_ratio,
+                        )
                 meta.add_request(req_meta)
 
         cached_reqs = scheduler_output.scheduled_cached_reqs
